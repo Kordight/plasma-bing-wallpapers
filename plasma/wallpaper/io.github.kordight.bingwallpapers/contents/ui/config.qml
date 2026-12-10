@@ -15,6 +15,9 @@ Kirigami.FormLayout {
     id: root
     twinFormLayouts: parentLayout
 
+    property var configDialog
+    property var wallpaperConfiguration
+
     property string cfg_Image
     property string cfg_ImageDefault
     property int cfg_FillMode
@@ -91,7 +94,7 @@ Kirigami.FormLayout {
     }
 
     function runCli(tag, args) {
-        var cmd = "sh -c '\"${HOME}/.local/bin/plasma-bing-wallpapers\" " + args + "' # " + tag + ":" + Date.now();
+        var cmd = '"$HOME/.local/bin/plasma-bing-wallpapers" ' + args + ' # ' + tag + ':' + Date.now();
         execSource.connectSource(cmd);
     }
 

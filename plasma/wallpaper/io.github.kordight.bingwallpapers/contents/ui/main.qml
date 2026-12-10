@@ -28,7 +28,7 @@ WallpaperItem {
     }
 
     function runBingCli(args) {
-        var cmd = "sh -c '\"${HOME}/.local/bin/plasma-bing-wallpapers\" " + args + "'";
+        var cmd = '"$HOME/.local/bin/plasma-bing-wallpapers" ' + args + ' # ' + Date.now();
         execSource.connectSource(cmd);
     }
 

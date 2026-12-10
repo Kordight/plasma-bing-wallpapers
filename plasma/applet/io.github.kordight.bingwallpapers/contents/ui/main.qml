@@ -40,7 +40,7 @@ PlasmoidItem {
     }
 
     function runCli(tag, args) {
-        var cmd = "sh -c '\"${HOME}/.local/bin/plasma-bing-wallpapers\" " + args + "' # " + tag + ":" + Date.now();
+        var cmd = '"$HOME/.local/bin/plasma-bing-wallpapers" ' + args + ' # ' + tag + ':' + Date.now();
         execSource.connectSource(cmd);
     }
 

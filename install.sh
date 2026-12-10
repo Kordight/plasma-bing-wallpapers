@@ -40,11 +40,13 @@ install_kpackage() {
     echo "==> Installing ${label} (${PLUGIN_ID})"
     if kpackagetool6 --type "${pkg_type}" --show "${PLUGIN_ID}" >/dev/null 2>&1; then
         kpackagetool6 --type "${pkg_type}" --upgrade "${pkg_src}"
+        UPGRADED_KPACKAGE=true
     else
         kpackagetool6 --type "${pkg_type}" --install "${pkg_src}"
     fi
 }
 
+UPGRADED_KPACKAGE=false
 install_kpackage "Plasma/Wallpaper" "${REPO_DIR}/plasma/wallpaper/${PLUGIN_ID}" "Plasma Wallpaper Plugin"
 install_kpackage "Plasma/Applet" "${REPO_DIR}/plasma/applet/${PLUGIN_ID}" "Plasma Companion Applet"
 
@@ -74,3 +76,6 @@ fi
 echo "==> Done! Plasma Bing Wallpapers is installed and active."
 echo "    - Desktop settings: Right-click desktop -> Desktop and Wallpaper -> Bing Dynamic Wallpapers"
 echo "    - Panel/Tray widget: Add Widgets -> Bing Wallpapers (or System Tray Settings -> Entries)"
+if [[ "${UPGRADED_KPACKAGE}" == "true" ]]; then
+    echo "    - Note: Plasma caches QML in memory. Run 'systemctl --user restart plasma-plasmashell.service' if upgrading an active plugin."
+fi
