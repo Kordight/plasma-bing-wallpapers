@@ -1,0 +1,21 @@
+{
+    "KPackageStructure": "Plasma/Wallpaper",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Kordight"
+            }
+        ],
+        "Description": "Deduplicated daily Bing wallpapers across multiple monitors and lock screen",
+        "Description[pl]": "Codzienne tapety Bing bez duplikatów dla wielu monitorów i ekranu blokady",
+        "EnabledByDefault": true,
+        "Icon": "preferences-desktop-wallpaper",
+        "Id": "io.github.kordight.bingwallpapers",
+        "License": "GPL-3.0-or-later",
+        "Name": "Bing Dynamic Wallpapers",
+        "Name[pl]": "Dynamiczne tapety Bing",
+        "Version": "2.0.0",
+        "Website": "https://github.com/Kordight/plasma-bing-wallpapers"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

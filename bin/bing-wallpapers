@@ -1,0 +1,1447 @@
+#!/usr/bin/env python3
+"""
+Bing Dynamic Wallpapers for KDE Plasma 6.
+
+Features:
+- Content-addressed & canonical-ID deduplication (zero duplicate files on disk,
+  zero duplicate wallpapers across monitors and lock screen, even across markets).
+- Automatic multi-monitor geometry & orientation detection via Plasma scripting API
+  (serves native 1080x1920 portrait crops on vertical monitors or UHD on landscape).
+- Native integration with the Plasma 6 Wallpaper Plugin
+  (`io.github.kordight.bingwallpapers`) with automatic fallback to `org.kde.image`.
+- Lock screen (`kscreenlockerrc`) and login screen (`plasma-login-manager` + legacy SDDM) support.
+- Atomic downloads with JPEG verification, file locking, and network-readiness retries.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Iterator
+
+APP_NAME = "bing-wallpapers"
+PLUGIN_ID = "io.github.kordight.bingwallpapers"
+BING_API_URL = "https://www.bing.com/HPImageArchive.aspx"
+BING_BASE_URL = "https://www.bing.com"
+USER_AGENT = "PlasmaBingWallpapers/2.0 (KDE Plasma 6)"
+
+SUPPORTED_MARKETS = [
+    "pl-PL",
+    "en-US",
+    "en-GB",
+    "ja-JP",
+    "de-DE",
+    "fr-FR",
+    "es-ES",
+    "it-IT",
+    "en-CA",
+    "en-AU",
+    "zh-CN",
+    "pt-BR",
+]
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "desktop_market": "pl-PL",
+    "lock_market": "ja-JP",
+    "extra_markets": ["en-US", "de-DE", "fr-FR"],
+    "keep_days": 14,
+    "portrait_mode": "auto",  # "auto" (1080x1920 for portrait) or "uhd"
+    "sync_lock_screen": True,
+    "use_native_wallpaper_plugin": True,
+    "notify": "errors",  # "always" | "errors" | "never"
+    "paused": False,
+}
+
+# System paths for login-screen integration (root only)
+PLASMALOGIN_CONF = Path("/etc/plasmalogin.conf")
+PLASMALOGIN_WALL_DIR = Path("/var/lib/plasmalogin/wallpapers")
+PLASMALOGIN_WALL_FILE = PLASMALOGIN_WALL_DIR / "bing-wallpaper.jpg"
+SDDM_WALL_FILE = Path("/var/lib/sddm/bing-wallpaper.jpg")
+SDDM_THEME_USER = Path("/usr/share/sddm/themes/breeze/theme.conf.user")
+
+
+def xdg_config_dir() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / APP_NAME
+
+
+def xdg_data_dir() -> Path:
+    base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return base / APP_NAME
+
+
+def images_dir(data_dir: Path | None = None) -> Path:
+    return (data_dir or xdg_data_dir()) / "images"
+
+
+def state_file_path(data_dir: Path | None = None) -> Path:
+    return (data_dir or xdg_data_dir()) / "state.json"
+
+
+def config_file_path(config_dir: Path | None = None) -> Path:
+    return (config_dir or xdg_config_dir()) / "config.json"
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def log(msg: str, *, quiet: bool = False) -> None:
+    if quiet:
+        return
+    ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_config(config_dir: Path | None = None) -> dict[str, Any]:
+    cfg = dict(DEFAULT_CONFIG)
+    path = config_file_path(config_dir)
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg.update(raw)
+        except (OSError, json.JSONDecodeError):
+            pass
+    # Normalize types
+    cfg["keep_days"] = max(1, min(365, int(cfg.get("keep_days", DEFAULT_CONFIG["keep_days"]))))
+    if cfg.get("portrait_mode") not in ("auto", "uhd"):
+        cfg["portrait_mode"] = "auto"
+    if cfg.get("notify") not in ("always", "errors", "never"):
+        cfg["notify"] = "errors"
+    cfg["sync_lock_screen"] = bool(cfg.get("sync_lock_screen", True))
+    cfg["use_native_wallpaper_plugin"] = bool(cfg.get("use_native_wallpaper_plugin", True))
+    cfg["paused"] = bool(cfg.get("paused", False))
+    if not isinstance(cfg.get("extra_markets"), list):
+        cfg["extra_markets"] = list(DEFAULT_CONFIG["extra_markets"])
+    return cfg
+
+
+def save_config(cfg: dict[str, Any], config_dir: Path | None = None) -> None:
+    atomic_write_json(config_file_path(config_dir), cfg)
+
+
+def load_state(data_dir: Path | None = None) -> dict[str, Any]:
+    path = state_file_path(data_dir)
+    empty: dict[str, Any] = {
+        "version": 2,
+        "updated_at": None,
+        "latest_startdate": None,
+        "revision": 0,
+        "current": {
+            "desktops": [],
+            "lock": None,
+        },
+        "images": {},
+        "recent_lock_ids": [],
+    }
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                empty.update(raw)
+                if not isinstance(empty.get("current"), dict):
+                    empty["current"] = {"desktops": [], "lock": None}
+                if not isinstance(empty.get("images"), dict):
+                    empty["images"] = {}
+                if not isinstance(empty.get("recent_lock_ids"), list):
+                    empty["recent_lock_ids"] = []
+        except (OSError, json.JSONDecodeError):
+            pass
+    return empty
+
+
+def save_state(state: dict[str, Any], data_dir: Path | None = None) -> None:
+    atomic_write_json(state_file_path(data_dir), state)
+
+
+@contextlib.contextmanager
+def instance_lock() -> Iterator[None]:
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    runtime.mkdir(parents=True, exist_ok=True)
+    lock_path = runtime / f"{APP_NAME}-{os.getuid()}.lock"
+    with lock_path.open("w", encoding="utf-8") as fh:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+# ---------------------------------------------------------------------------
+# Canonical ID, Metadata & Hashing
+# ---------------------------------------------------------------------------
+
+
+def canonical_photo_id(urlbase: str, fallback_hsh: str = "") -> str:
+    """
+    Extract a market-independent canonical photo identifier from Bing's urlbase.
+
+    Bing serves the exact same photo across regions under different suffixes and hsh:
+      /th?id=OHR.CheshireDeer_ROW9157355390   -> OHR.CheshireDeer
+      /th?id=OHR.CheshireDeer_JA-JP8082534450 -> OHR.CheshireDeer
+      /th?id=OHR.CheshireDeer_EN-US1234567890 -> OHR.CheshireDeer
+    """
+    if urlbase:
+        parsed = urllib.parse.urlparse(urlbase)
+        qs = urllib.parse.parse_qs(parsed.query)
+        raw_id = qs.get("id", [""])[0]
+        if not raw_id:
+            match = re.search(r"id=([^&]+)", urlbase)
+            raw_id = match.group(1) if match else ""
+        if raw_id:
+            # Strip trailing market/numeric suffix such as _ROW9157355390 or _JA-JP8082534450
+            stem = re.sub(r"_[A-Za-z]{2,4}(?:-[A-Za-z]{2,4})?\d+$", "", raw_id)
+            stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")
+            if stem:
+                return stem
+    if fallback_hsh:
+        clean = re.sub(r"[^A-Za-z0-9]+", "", fallback_hsh)[:24]
+        if clean:
+            return f"BING.{clean}"
+    digest = hashlib.sha256(urlbase.encode("utf-8")).hexdigest()[:16]
+    return f"BING.{digest}"
+
+
+def parse_copyright_and_title(raw_title: str, raw_copyright: str) -> tuple[str, str]:
+    """Extract clean human-readable title and photographer/author attribution."""
+    cp = (raw_copyright or "").strip()
+    title = (raw_title or "").strip()
+    author = ""
+
+    # Split trailing "(© Author/Agency)" or "(Author)"
+    match = re.search(r"\s*\((©[^)]*|[^)]+)\)\s*$", cp)
+    if match:
+        author = match.group(1).strip()
+        desc = cp[: match.start()].strip()
+    else:
+        desc = cp
+
+    # Bing ROW markets (e.g. pl-PL) often return literal "Info" as title
+    if not title or title.lower() in ("info", "information", "bing"):
+        title = desc or "Bing Wallpaper of the Day"
+    elif desc and title.lower() != desc.lower():
+        # Keep concise Bing title; full description stays in `copyright`
+        pass
+
+    return title, author
+
+
+def normalize_info_url(copyrightlink: str) -> str:
+    link = (copyrightlink or "").strip()
+    if not link or link.lower().startswith("javascript:"):
+        return ""
+    if link.startswith("/"):
+        return f"{BING_BASE_URL}{link}"
+    if link.startswith("http://") or link.startswith("https://"):
+        return link
+    return ""
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(131072), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def is_valid_image_file(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size < 10_240:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(12)
+        # JPEG, PNG, or WebP magic bytes
+        return (
+            head.startswith(b"\xff\xd8\xff")
+            or head.startswith(b"\x89PNG\r\n\x1a\n")
+            or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+        )
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Bing API & Deduplicated Downloader
+# ---------------------------------------------------------------------------
+
+
+def http_get_bytes(url: str, timeout: int = 30, retries: int = 3) -> bytes:
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    raise urllib.error.HTTPError(url, resp.status, "HTTP error", resp.headers, None)
+                return resp.read()
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(min(2 * (attempt + 1), 6))
+    raise RuntimeError(f"Failed to fetch {url}: {last_err}")
+
+
+def wait_for_network(max_wait_sec: int = 45, *, quiet: bool = False) -> bool:
+    """Wait for Bing endpoint reachability on startup / resume from sleep."""
+    deadline = time.monotonic() + max_wait_sec
+    delay = 2.0
+    attempt = 0
+    probe_url = f"{BING_API_URL}?format=js&idx=0&n=1&mkt=en-US"
+    while True:
+        attempt += 1
+        try:
+            http_get_bytes(probe_url, timeout=8, retries=1)
+            return True
+        except RuntimeError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            sleep_for = min(delay, remaining)
+            log(f"Waiting for network ({attempt})... retrying in {sleep_for:.0f}s", quiet=quiet)
+            time.sleep(sleep_for)
+            delay = min(delay * 1.8, 12.0)
+
+
+def fetch_bing_market_pool(market: str, pages: int = 2) -> list[dict[str, Any]]:
+    """
+    Fetch up to ~15 recent Bing wallpapers for a market (idx=0&n=8 and idx=7&n=8)
+    and deduplicate them by canonical_photo_id.
+    """
+    items: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    offsets = [0] if pages <= 1 else [0, 7]
+
+    for idx in offsets:
+        qs = urllib.parse.urlencode({"format": "js", "idx": idx, "n": 8, "mkt": market})
+        url = f"{BING_API_URL}?{qs}"
+        raw = http_get_bytes(url, timeout=20, retries=3)
+        data = json.loads(raw.decode("utf-8"))
+        for entry in data.get("images", []):
+            urlbase = entry.get("urlbase", "")
+            if not urlbase:
+                continue
+            cid = canonical_photo_id(urlbase, entry.get("hsh", ""))
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            title, author = parse_copyright_and_title(
+                entry.get("title", ""), entry.get("copyright", "")
+            )
+            items.append(
+                {
+                    "canonical_id": cid,
+                    "urlbase": urlbase,
+                    "hsh": entry.get("hsh", ""),
+                    "startdate": entry.get("startdate", ""),
+                    "market": market,
+                    "title": title,
+                    "author": author,
+                    "copyright": entry.get("copyright", ""),
+                    "info_url": normalize_info_url(entry.get("copyrightlink", "")),
+                }
+            )
+    return items
+
+
+def build_candidate_urls(urlbase: str, variant: str) -> list[tuple[str, str]]:
+    base = f"{BING_BASE_URL}{urlbase}"
+    if variant == "1080x1920":
+        return [
+            ("1080x1920", f"{base}_1080x1920.jpg"),
+            ("UHD", f"{base}_UHD.jpg"),
+            ("1920x1080", f"{base}_1920x1080.jpg"),
+        ]
+    return [
+        ("UHD", f"{base}_UHD.jpg"),
+        ("1920x1080", f"{base}_1920x1080.jpg"),
+    ]
+
+
+def ensure_image_cached(
+    item: dict[str, Any],
+    variant: str,
+    state: dict[str, Any],
+    data_dir: Path | None = None,
+    *,
+    quiet: bool = False,
+) -> dict[str, Any]:
+    """
+    Ensure the image for `item` and `variant` is cached on disk without duplicates.
+
+    Checks:
+      1. Existing canonical file on disk (`<canonical_id>_<variant>.jpg`).
+      2. Existing SHA-256 hash match across the entire cache (content-level dedup).
+      3. Atomic write with JPEG header validation.
+    """
+    img_dir = images_dir(data_dir)
+    img_dir.mkdir(parents=True, exist_ok=True)
+    cid = item["canonical_id"]
+    images_index: dict[str, Any] = state.setdefault("images", {})
+
+    # 1) Reuse existing canonical file for requested variant if valid
+    preferred_path = img_dir / f"{cid}_{variant}.jpg"
+    if is_valid_image_file(preferred_path):
+        existing_meta = None
+        for meta in images_index.values():
+            if meta.get("path") == str(preferred_path):
+                existing_meta = meta
+                break
+        digest = existing_meta["sha256"] if existing_meta and existing_meta.get("sha256") else sha256_file(preferred_path)
+        record = {
+            **item,
+            "variant": variant,
+            "path": str(preferred_path),
+            "sha256": digest,
+            "size_bytes": preferred_path.stat().st_size,
+            "downloaded_at": (existing_meta or {}).get("downloaded_at") or now_iso(),
+            "last_used_at": now_iso(),
+            "reused": True,
+        }
+        images_index[digest] = {k: v for k, v in record.items() if k != "reused"}
+        return record
+
+    # 2) Download with fallback variants into temporary file
+    tmp_path = img_dir / f".{cid}_{variant}.{os.getpid()}.tmp"
+    actual_variant = variant
+    downloaded = False
+    try:
+        for cand_variant, url in build_candidate_urls(item["urlbase"], variant):
+            try:
+                content = http_get_bytes(url, timeout=60, retries=3)
+                tmp_path.write_bytes(content)
+                if is_valid_image_file(tmp_path):
+                    actual_variant = cand_variant
+                    downloaded = True
+                    break
+            except RuntimeError:
+                continue
+
+        if not downloaded:
+            raise RuntimeError(f"Could not download any valid image variant for {cid}")
+
+        digest = sha256_file(tmp_path)
+
+        # 3) Content-addressed deduplication: check if identical bytes already exist!
+        existing_by_hash = images_index.get(digest)
+        if existing_by_hash:
+            existing_path = Path(existing_by_hash.get("path", ""))
+            if is_valid_image_file(existing_path):
+                tmp_path.unlink(missing_ok=True)
+                log(
+                    f"Deduplicated by SHA-256: {cid} matches existing {existing_path.name}",
+                    quiet=quiet,
+                )
+                existing_by_hash["last_used_at"] = now_iso()
+                return {
+                    **existing_by_hash,
+                    "canonical_id": cid,
+                    "title": item["title"] or existing_by_hash.get("title", ""),
+                    "author": item["author"] or existing_by_hash.get("author", ""),
+                    "info_url": item["info_url"] or existing_by_hash.get("info_url", ""),
+                    "reused": True,
+                }
+
+        # Also scan disk once if index was empty/rebuilt
+        final_path = img_dir / f"{cid}_{actual_variant}.jpg"
+        for disk_file in img_dir.glob("*.jpg"):
+            if disk_file == final_path or not is_valid_image_file(disk_file):
+                continue
+            if sha256_file(disk_file) == digest:
+                tmp_path.unlink(missing_ok=True)
+                log(
+                    f"Deduplicated against cache file: {cid} matches {disk_file.name}",
+                    quiet=quiet,
+                )
+                record = {
+                    **item,
+                    "variant": actual_variant,
+                    "path": str(disk_file),
+                    "sha256": digest,
+                    "size_bytes": disk_file.stat().st_size,
+                    "downloaded_at": now_iso(),
+                    "last_used_at": now_iso(),
+                    "reused": True,
+                }
+                images_index[digest] = {k: v for k, v in record.items() if k != "reused"}
+                return record
+
+        os.replace(tmp_path, final_path)
+        record = {
+            **item,
+            "variant": actual_variant,
+            "path": str(final_path),
+            "sha256": digest,
+            "size_bytes": final_path.stat().st_size,
+            "downloaded_at": now_iso(),
+            "last_used_at": now_iso(),
+            "reused": False,
+        }
+        images_index[digest] = {k: v for k, v in record.items() if k != "reused"}
+        log(f"Downloaded {final_path.name} ({record['size_bytes'] // 1024} KB)", quiet=quiet)
+        return record
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# KDE Plasma 6 Detection & Integration
+# ---------------------------------------------------------------------------
+
+
+def find_qdbus() -> str:
+    for cmd in ("qdbus-qt6", "qdbus6", "qdbus"):
+        found = shutil.which(cmd)
+        if found:
+            return found
+    raise RuntimeError("No QDBus command found (expected qdbus-qt6, qdbus6, or qdbus)")
+
+
+def eval_plasma_script(js: str) -> str:
+    qdbus = find_qdbus()
+    res = subprocess.run(
+        [qdbus, "org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", js],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    return res.stdout.strip()
+
+
+def detect_output_names() -> dict[int, str]:
+    """Optionally enrich Plasma screen indices with output connector names (e.g. DP-4, DP-3)."""
+    kscreen = shutil.which("kscreen-doctor")
+    if not kscreen:
+        return {}
+    try:
+        res = subprocess.run([kscreen, "-j"], capture_output=True, text=True, timeout=5)
+        if res.returncode != 0 or not res.stdout.strip():
+            return {}
+        data = json.loads(res.stdout)
+        enabled = [o for o in data.get("outputs", []) if o.get("enabled") and o.get("connected")]
+        enabled.sort(key=lambda o: (o.get("priority", 99), o.get("id", 99)))
+        return {idx: str(out.get("name", f"Screen {idx + 1}")) for idx, out in enumerate(enabled)}
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return {}
+
+
+def detect_plasma_desktops() -> list[dict[str, Any]]:
+    """Query Plasma for active desktop containments and their true rotated screen geometries."""
+    js = (
+        "var d = desktops(); var out = []; "
+        "for (var i = 0; i < d.length; i++) { "
+        "  var g = screenGeometry(d[i].screen); "
+        "  out.push({index: i, screen: d[i].screen, width: g.width, height: g.height, plugin: d[i].wallpaperPlugin}); "
+        "} "
+        "print(JSON.stringify(out));"
+    )
+    raw = eval_plasma_script(js)
+    desktops = json.loads(raw) if raw else []
+    names = detect_output_names()
+    for item in desktops:
+        w = int(item.get("width", 1920) or 1920)
+        h = int(item.get("height", 1080) or 1080)
+        item["orientation"] = "portrait" if h > w else "landscape"
+        item["output_name"] = names.get(item.get("screen", item["index"]), f"Screen {item['index'] + 1}")
+    return desktops
+
+
+def is_native_plugin_installed() -> bool:
+    candidates = [
+        Path.home() / ".local" / "share" / "plasma" / "wallpapers" / PLUGIN_ID / "metadata.json",
+        Path("/usr/share/plasma/wallpapers") / PLUGIN_ID / "metadata.json",
+    ]
+    return any(p.is_file() for p in candidates)
+
+
+def apply_desktop_wallpapers(
+    assignments: list[dict[str, Any]],
+    *,
+    use_native_plugin: bool,
+    revision: int,
+) -> str:
+    """Apply wallpaper assignments to every Plasma desktop via evaluateScript."""
+    plugin = PLUGIN_ID if (use_native_plugin and is_native_plugin_installed()) else "org.kde.image"
+    payload = [
+        {
+            "image": f"file://{a['path']}",
+            "title": a.get("title", ""),
+            "author": a.get("author", ""),
+            "copyright": a.get("copyright", ""),
+            "infoUrl": a.get("info_url", ""),
+            "market": a.get("market", ""),
+            "startDate": a.get("startdate", ""),
+            "canonicalId": a.get("canonical_id", ""),
+            "outputName": a.get("output_name", ""),
+            "screenIndex": a.get("index", idx),
+            "revision": revision,
+        }
+        for idx, a in enumerate(assignments)
+    ]
+
+    payload_js = json.dumps(payload, ensure_ascii=False)
+    plugin_js = json.dumps(plugin)
+
+    js = f"""
+var items = {payload_js};
+var targetPlugin = {plugin_js};
+var d = desktops();
+for (var i = 0; i < d.length; i++) {{
+    var item = items[i % items.length];
+    if (d[i].wallpaperPlugin !== targetPlugin) {{
+        d[i].wallpaperPlugin = targetPlugin;
+    }}
+    d[i].currentConfigGroup = ["Wallpaper", targetPlugin, "General"];
+    d[i].writeConfig("Image", item.image);
+    if (targetPlugin !== "org.kde.image") {{
+        d[i].writeConfig("Title", item.title);
+        d[i].writeConfig("Author", item.author);
+        d[i].writeConfig("Copyright", item.copyright);
+        d[i].writeConfig("InfoUrl", item.infoUrl);
+        d[i].writeConfig("Market", item.market);
+        d[i].writeConfig("StartDate", item.startDate);
+        d[i].writeConfig("CanonicalId", item.canonicalId);
+        d[i].writeConfig("OutputName", item.outputName);
+        d[i].writeConfig("ScreenIndex", item.screenIndex);
+        d[i].writeConfig("Revision", item.revision);
+    }}
+}}
+"""
+    eval_plasma_script(js)
+    return plugin
+
+
+def apply_lock_screen_wallpaper(image_path: str) -> None:
+    kwrite = shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5")
+    if not kwrite:
+        raise RuntimeError("kwriteconfig6 not found")
+    subprocess.run(
+        [
+            kwrite,
+            "--file",
+            "kscreenlockerrc",
+            "--group",
+            "Greeter",
+            "--group",
+            "Wallpaper",
+            "--group",
+            "org.kde.image",
+            "--group",
+            "General",
+            "--key",
+            "Image",
+            f"file://{image_path}",
+        ],
+        check=True,
+        timeout=10,
+    )
+
+
+def apply_login_screen_wallpaper(image_path: Path, mode: str = "auto", *, quiet: bool = False) -> None:
+    """Update plasma-login-manager (Plasma 6.6+) or legacy SDDM login screen wallpaper (root only)."""
+    if os.geteuid() != 0:
+        raise RuntimeError("Login-screen update must be run as root (sudo).")
+    if not is_valid_image_file(image_path):
+        raise RuntimeError(f"Not a valid image file: {image_path}")
+
+    use_plasmalogin = (mode == "plasmalogin") or (
+        mode == "auto" and (PLASMALOGIN_CONF.exists() or shutil.which("plasma-login-wallpaper"))
+    )
+
+    if use_plasmalogin:
+        PLASMALOGIN_WALL_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(PLASMALOGIN_WALL_DIR, 0o755)
+        tmp = PLASMALOGIN_WALL_FILE.with_suffix(".tmp")
+        shutil.copy2(image_path, tmp)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, PLASMALOGIN_WALL_FILE)
+
+        kwrite = shutil.which("kwriteconfig6")
+        if kwrite:
+            subprocess.run(
+                [
+                    kwrite,
+                    "--file",
+                    str(PLASMALOGIN_CONF),
+                    "--group",
+                    "Greeter",
+                    "--group",
+                    "Wallpaper",
+                    "--group",
+                    "org.kde.image",
+                    "--group",
+                    "General",
+                    "--key",
+                    "Image",
+                    f"file://{PLASMALOGIN_WALL_FILE}",
+                ],
+                check=True,
+            )
+        else:
+            PLASMALOGIN_CONF.write_text(
+                f"[Greeter][Wallpaper][org.kde.image][General]\nImage=file://{PLASMALOGIN_WALL_FILE}\n",
+                encoding="utf-8",
+            )
+        log(f"Plasma Login Manager wallpaper updated: {PLASMALOGIN_WALL_FILE}", quiet=quiet)
+        return
+
+    # Legacy SDDM fallback
+    if not SDDM_THEME_USER.parent.is_dir():
+        raise RuntimeError(f"Neither plasma-login-manager nor SDDM theme directory found ({SDDM_THEME_USER.parent})")
+
+    SDDM_WALL_FILE.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(SDDM_WALL_FILE.parent, 0o755)
+    tmp = SDDM_WALL_FILE.with_suffix(".tmp")
+    shutil.copy2(image_path, tmp)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, SDDM_WALL_FILE)
+
+    existing = SDDM_THEME_USER.read_text(encoding="utf-8") if SDDM_THEME_USER.is_file() else "[General]\n"
+    if re.search(r"^background=", existing, flags=re.MULTILINE):
+        updated = re.sub(
+            r"^background=.*$", f"background={SDDM_WALL_FILE}", existing, flags=re.MULTILINE
+        )
+    else:
+        updated = existing.rstrip() + f"\nbackground={SDDM_WALL_FILE}\n"
+    SDDM_THEME_USER.write_text(updated, encoding="utf-8")
+    log(f"SDDM wallpaper updated: {SDDM_WALL_FILE}", quiet=quiet)
+
+
+def send_notification(title: str, body: str, *, urgency: str = "normal") -> None:
+    notify = shutil.which("notify-send")
+    if not notify or not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        return
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            [
+                notify,
+                "--app-name=Bing Dynamic Wallpapers",
+                "--icon=preferences-desktop-wallpaper",
+                f"--urgency={urgency}",
+                title,
+                body,
+            ],
+            timeout=5,
+            check=False,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Selection & Deduplication Logic
+# ---------------------------------------------------------------------------
+
+
+def select_unique_desktop_items(
+    pool: list[dict[str, Any]],
+    count: int,
+    *,
+    shuffle: bool = False,
+    avoid_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Choose `count` candidates with strictly distinct canonical_photo_id values.
+    In shuffle mode, prioritizes images not currently displayed (`avoid_ids`).
+    """
+    deduped: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in pool:
+        cid = item["canonical_id"]
+        if cid not in seen:
+            seen.add(cid)
+            deduped.append(item)
+
+    if len(deduped) < count:
+        raise RuntimeError(
+            f"Not enough unique wallpapers in pool ({len(deduped)} available, {count} screens required)"
+        )
+
+    if not shuffle:
+        return deduped[:count]
+
+    avoid = avoid_ids or set()
+    fresh = [it for it in deduped if it["canonical_id"] not in avoid]
+    fallback = [it for it in deduped if it["canonical_id"] in avoid]
+    random.shuffle(fresh)
+    random.shuffle(fallback)
+    return (fresh + fallback)[:count]
+
+
+def select_unique_lock_item(
+    lock_pool: list[dict[str, Any]],
+    excluded_ids: set[str],
+    recent_lock_ids: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """
+    Select a lock-screen candidate guaranteed not to duplicate any assigned desktop wallpaper,
+    preferring candidates not recently used on the lock screen.
+    """
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in lock_pool:
+        cid = item["canonical_id"]
+        if cid in excluded_ids or cid in seen:
+            continue
+        seen.add(cid)
+        candidates.append(item)
+
+    if not candidates:
+        return None
+
+    recent = set((recent_lock_ids or [])[-4:])
+    fresh = [c for c in candidates if c["canonical_id"] not in recent]
+    return random.choice(fresh if fresh else candidates)
+
+
+def build_multi_market_pool(primary_market: str, extra_markets: list[str], min_needed: int) -> list[dict[str, Any]]:
+    pool = fetch_bing_market_pool(primary_market, pages=2)
+    seen = {it["canonical_id"] for it in pool}
+    if len(pool) >= min_needed:
+        return pool
+    for mkt in extra_markets:
+        if mkt == primary_market:
+            continue
+        try:
+            extra = fetch_bing_market_pool(mkt, pages=2)
+        except RuntimeError:
+            continue
+        for it in extra:
+            if it["canonical_id"] not in seen:
+                seen.add(it["canonical_id"])
+                pool.append(it)
+        if len(pool) >= min_needed:
+            break
+    return pool
+
+
+# ---------------------------------------------------------------------------
+# Cache Cleanup & Legacy Migration
+# ---------------------------------------------------------------------------
+
+
+def cleanup_cache(
+    state: dict[str, Any],
+    keep_days: int,
+    data_dir: Path | None = None,
+    *,
+    quiet: bool = False,
+) -> dict[str, int]:
+    """
+    Remove:
+      1. Legacy duplicate `bing-YYYY-MM-DD-*.jpg` files not currently active.
+      2. Orphan or duplicate files inside `images/` (keeping active files & unique hashes).
+      3. Unused cached images older than `keep_days` days.
+    Active wallpapers currently shown on desktops or lock screen are NEVER deleted.
+    """
+    d_dir = data_dir or xdg_data_dir()
+    img_dir = images_dir(d_dir)
+    img_dir.mkdir(parents=True, exist_ok=True)
+
+    active_paths: set[Path] = set()
+    for desk in state.get("current", {}).get("desktops", []):
+        if desk.get("path"):
+            active_paths.add(Path(desk["path"]).resolve())
+    lock_cur = state.get("current", {}).get("lock")
+    if isinstance(lock_cur, dict) and lock_cur.get("path"):
+        active_paths.add(Path(lock_cur["path"]).resolve())
+
+    removed_legacy = 0
+    removed_duplicates = 0
+    removed_expired = 0
+    freed_bytes = 0
+
+    # 1) Clean legacy root-level bing-YYYY-MM-DD-*.jpg files
+    for legacy_file in sorted(d_dir.glob("bing-*.jpg")):
+        if legacy_file.resolve() in active_paths:
+            continue
+        with contextlib.suppress(OSError):
+            size = legacy_file.stat().st_size
+            legacy_file.unlink()
+            removed_legacy += 1
+            freed_bytes += size
+
+    # 2) Deduplicate images/ by SHA-256 and remove invalid/expired non-active files
+    cutoff = time.time() - (keep_days * 86400)
+    seen_hashes: dict[str, Path] = {}
+
+    # Always register active files first so deduplication never drops an active path
+    all_files = sorted(img_dir.glob("*.jpg"), key=lambda p: (p.resolve() not in active_paths, -p.stat().st_mtime))
+    for path in all_files:
+        resolved = path.resolve()
+        is_active = resolved in active_paths
+
+        if not is_valid_image_file(path):
+            if not is_active:
+                with contextlib.suppress(OSError):
+                    freed_bytes += path.stat().st_size
+                    path.unlink()
+                    removed_duplicates += 1
+            continue
+
+        digest = sha256_file(path)
+        if digest in seen_hashes and not is_active:
+            with contextlib.suppress(OSError):
+                freed_bytes += path.stat().st_size
+                path.unlink()
+                removed_duplicates += 1
+            continue
+        seen_hashes[digest] = path
+
+        # Expiry check for non-active files
+        if not is_active:
+            meta = state.get("images", {}).get(digest, {})
+            last_used_ts = path.stat().st_mtime
+            if meta.get("last_used_at"):
+                with contextlib.suppress(ValueError):
+                    last_used_ts = dt.datetime.fromisoformat(meta["last_used_at"]).timestamp()
+            if last_used_ts < cutoff:
+                with contextlib.suppress(OSError):
+                    freed_bytes += path.stat().st_size
+                    path.unlink()
+                    removed_expired += 1
+                    seen_hashes.pop(digest, None)
+
+    # 3) Prune stale index entries
+    valid_index: dict[str, Any] = {}
+    for digest, meta in state.get("images", {}).items():
+        p = Path(meta.get("path", ""))
+        if p.is_file():
+            valid_index[digest] = meta
+    state["images"] = valid_index
+
+    if removed_legacy or removed_duplicates or removed_expired:
+        log(
+            f"Cleanup: removed {removed_legacy} legacy, {removed_duplicates} duplicate, "
+            f"{removed_expired} expired files ({freed_bytes / (1024 * 1024):.1f} MB freed).",
+            quiet=quiet,
+        )
+    return {
+        "removed_legacy": removed_legacy,
+        "removed_duplicates": removed_duplicates,
+        "removed_expired": removed_expired,
+        "freed_bytes": freed_bytes,
+    }
+
+
+def cache_stats(data_dir: Path | None = None) -> dict[str, Any]:
+    d_dir = data_dir or xdg_data_dir()
+    img_dir = images_dir(d_dir)
+    files = list(img_dir.glob("*.jpg")) if img_dir.is_dir() else []
+    legacy_files = list(d_dir.glob("bing-*.jpg")) if d_dir.is_dir() else []
+    hashes: set[str] = set()
+    total_bytes = 0
+    for f in files:
+        with contextlib.suppress(OSError):
+            total_bytes += f.stat().st_size
+            hashes.add(sha256_file(f))
+    return {
+        "total_files": len(files),
+        "unique_images": len(hashes),
+        "duplicate_files": max(0, len(files) - len(hashes)),
+        "legacy_files": len(legacy_files),
+        "total_bytes": total_bytes,
+        "directory": str(d_dir),
+    }
+
+
+# ---------------------------------------------------------------------------
+# High-Level Actions
+# ---------------------------------------------------------------------------
+
+
+def run_update(
+    *,
+    shuffle: bool = False,
+    force: bool = False,
+    wait_net: bool = False,
+    quiet: bool = False,
+    notify_override: str | None = None,
+) -> dict[str, Any]:
+    cfg = load_config()
+    if cfg.get("paused") and not force and not shuffle:
+        log("Updates are paused. Use --force or `bing-wallpapers resume` to update.", quiet=quiet)
+        return {"status": "paused"}
+
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        raise RuntimeError("No D-Bus graphical session detected (DBUS_SESSION_BUS_ADDRESS is unset).")
+
+    if wait_net and not wait_for_network(max_wait_sec=45, quiet=quiet):
+        raise RuntimeError("Network unavailable after waiting 45s.")
+
+    state = load_state()
+    desktops = detect_plasma_desktops()
+    if not desktops:
+        raise RuntimeError("Plasma reported 0 desktop containments.")
+
+    screen_count = len(desktops)
+    desktop_market = cfg["desktop_market"]
+    lock_market = cfg["lock_market"]
+    extra_markets = list(cfg.get("extra_markets", []))
+
+    log(
+        f"Fetching Bing pool ({desktop_market}) for {screen_count} screen(s)...",
+        quiet=quiet,
+    )
+    min_needed = screen_count + (4 if shuffle else 1)
+    desktop_pool = build_multi_market_pool(desktop_market, extra_markets, min_needed)
+
+    current_desktop_ids = {
+        d.get("canonical_id", "") for d in state.get("current", {}).get("desktops", [])
+    }
+    chosen_desktop = select_unique_desktop_items(
+        desktop_pool,
+        screen_count,
+        shuffle=shuffle,
+        avoid_ids=current_desktop_ids if shuffle else None,
+    )
+
+    assigned_desktops: list[dict[str, Any]] = []
+    assigned_canonical_ids: set[str] = set()
+    assigned_hashes: set[str] = set()
+
+    for desk_info, item in zip(desktops, chosen_desktop):
+        variant = (
+            "1080x1920"
+            if (cfg["portrait_mode"] == "auto" and desk_info["orientation"] == "portrait")
+            else "UHD"
+        )
+        cached = ensure_image_cached(item, variant, state, quiet=quiet)
+        assigned_canonical_ids.add(cached["canonical_id"])
+        assigned_hashes.add(cached["sha256"])
+        assigned_desktops.append(
+            {
+                **cached,
+                "index": desk_info["index"],
+                "screen": desk_info["screen"],
+                "output_name": desk_info["output_name"],
+                "width": desk_info["width"],
+                "height": desk_info["height"],
+                "orientation": desk_info["orientation"],
+            }
+        )
+
+    revision = int(state.get("revision", 0)) + 1
+    active_plugin = apply_desktop_wallpapers(
+        assigned_desktops,
+        use_native_plugin=cfg["use_native_wallpaper_plugin"],
+        revision=revision,
+    )
+    log(
+        f"Updated {len(assigned_desktops)} desktop(s) via {active_plugin}.",
+        quiet=quiet,
+    )
+
+    # Lock screen update (guaranteed non-duplicate vs all desktops!)
+    assigned_lock: dict[str, Any] | None = state.get("current", {}).get("lock")
+    if cfg["sync_lock_screen"]:
+        today_str = dt.date.today().isoformat()
+        prev_date = str(state.get("updated_at") or "")[:10]
+        reuse_existing_lock = (
+            not shuffle
+            and isinstance(assigned_lock, dict)
+            and prev_date == today_str
+            and assigned_lock.get("market") == lock_market
+            and assigned_lock.get("canonical_id") not in assigned_canonical_ids
+            and assigned_lock.get("sha256") not in assigned_hashes
+            and assigned_lock.get("path")
+            and is_valid_image_file(Path(assigned_lock["path"]))
+        )
+        if reuse_existing_lock:
+            log(f"Lock-screen wallpaper already up-to-date: {assigned_lock.get('title', '')}", quiet=quiet)
+        else:
+            log(f"Selecting unique lock-screen wallpaper ({lock_market})...", quiet=quiet)
+            lock_pool = build_multi_market_pool(
+                lock_market,
+                [desktop_market] + extra_markets,
+                min_needed=screen_count + 4,
+            )
+            # Try until we get an image whose canonical_id AND sha256 don't match any desktop
+            excluded = set(assigned_canonical_ids)
+            recent_locks = list(state.get("recent_lock_ids", []))
+            while True:
+                lock_cand = select_unique_lock_item(lock_pool, excluded, recent_locks)
+                if lock_cand is None:
+                    log("Warning: no distinct lock-screen candidate available; keeping previous.", quiet=quiet)
+                    break
+                cached_lock = ensure_image_cached(lock_cand, "UHD", state, quiet=quiet)
+                if cached_lock["sha256"] in assigned_hashes:
+                    excluded.add(lock_cand["canonical_id"])
+                    continue
+                apply_lock_screen_wallpaper(cached_lock["path"])
+                assigned_lock = cached_lock
+                recent_locks.append(cached_lock["canonical_id"])
+                state["recent_lock_ids"] = recent_locks[-12:]
+                log(f"Lock-screen wallpaper updated: {cached_lock['title']}", quiet=quiet)
+                break
+
+    state["updated_at"] = now_iso()
+    state["latest_startdate"] = desktop_pool[0].get("startdate") if desktop_pool else None
+    state["revision"] = revision
+    state["active_plugin"] = active_plugin
+    state["current"] = {
+        "desktops": assigned_desktops,
+        "lock": assigned_lock,
+    }
+
+    cleanup_result = cleanup_cache(state, cfg["keep_days"], quiet=quiet)
+    save_state(state)
+
+    notify_mode = notify_override or cfg.get("notify", "errors")
+    if notify_mode == "always":
+        titles = " • ".join(d["title"] for d in assigned_desktops[:2])
+        send_notification("Bing Wallpapers Updated", titles)
+
+    return {
+        "status": "ok",
+        "revision": revision,
+        "plugin": active_plugin,
+        "desktops": assigned_desktops,
+        "lock": assigned_lock,
+        "cleanup": cleanup_result,
+    }
+
+
+def run_swap(*, quiet: bool = False) -> dict[str, Any]:
+    """Rotate wallpapers across connected monitors (re-fetching portrait/UHD variants as needed)."""
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        raise RuntimeError("No D-Bus graphical session detected.")
+    cfg = load_config()
+    state = load_state()
+    cur_desktops = list(state.get("current", {}).get("desktops", []))
+    desktops = detect_plasma_desktops()
+    if len(desktops) < 2 or len(cur_desktops) < 2:
+        log("Need at least 2 monitors to swap wallpapers.", quiet=quiet)
+        return {"status": "noop", "reason": "single_monitor"}
+
+    rotated = cur_desktops[1:] + cur_desktops[:1]
+    new_assignments: list[dict[str, Any]] = []
+    for desk_info, prev_item in zip(desktops, rotated):
+        variant = (
+            "1080x1920"
+            if (cfg["portrait_mode"] == "auto" and desk_info["orientation"] == "portrait")
+            else "UHD"
+        )
+        # Re-use/download appropriate orientation variant for this monitor
+        if prev_item.get("urlbase"):
+            cached = ensure_image_cached(prev_item, variant, state, quiet=quiet)
+        else:
+            cached = dict(prev_item)
+        new_assignments.append(
+            {
+                **cached,
+                "index": desk_info["index"],
+                "screen": desk_info["screen"],
+                "output_name": desk_info["output_name"],
+                "width": desk_info["width"],
+                "height": desk_info["height"],
+                "orientation": desk_info["orientation"],
+            }
+        )
+
+    revision = int(state.get("revision", 0)) + 1
+    plugin = apply_desktop_wallpapers(
+        new_assignments,
+        use_native_plugin=cfg["use_native_wallpaper_plugin"],
+        revision=revision,
+    )
+    state["updated_at"] = now_iso()
+    state["revision"] = revision
+    state["active_plugin"] = plugin
+    state["current"]["desktops"] = new_assignments
+    save_state(state)
+    log("Swapped wallpapers across monitors.", quiet=quiet)
+    return {"status": "ok", "revision": revision, "desktops": new_assignments}
+
+
+def query_timer_info() -> dict[str, Any]:
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        return {"enabled": False, "active": False, "next_trigger": ""}
+    info = {"enabled": False, "active": False, "next_trigger": ""}
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        en = subprocess.run(
+            [systemctl, "--user", "is-enabled", "bing-wallpapers.timer"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        info["enabled"] = en.stdout.strip() == "enabled"
+        ac = subprocess.run(
+            [systemctl, "--user", "is-active", "bing-wallpapers.timer"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        info["active"] = ac.stdout.strip() == "active"
+        show = subprocess.run(
+            [
+                systemctl,
+                "--user",
+                "show",
+                "bing-wallpapers.timer",
+                "-p",
+                "NextElapseUSecRealtime",
+                "--value",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        info["next_trigger"] = show.stdout.strip()
+    return info
+
+
+def build_status() -> dict[str, Any]:
+    cfg = load_config()
+    state = load_state()
+    return {
+        "updated_at": state.get("updated_at"),
+        "revision": state.get("revision", 0),
+        "active_plugin": state.get("active_plugin", ""),
+        "native_plugin_installed": is_native_plugin_installed(),
+        "paused": cfg.get("paused", False),
+        "config": cfg,
+        "supported_markets": SUPPORTED_MARKETS,
+        "current": state.get("current", {"desktops": [], "lock": None}),
+        "cache": cache_stats(),
+        "timer": query_timer_info(),
+    }
+
+
+def parse_config_value(key: str, raw: str) -> Any:
+    if key not in DEFAULT_CONFIG:
+        raise ValueError(f"Unknown config key: {key}")
+    default = DEFAULT_CONFIG[key]
+    if isinstance(default, bool):
+        low = raw.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+        raise ValueError(f"Boolean expected for {key}, got: {raw}")
+    if isinstance(default, int):
+        return int(raw)
+    if isinstance(default, list):
+        return [s.strip() for s in raw.split(",") if s.strip()]
+    return raw.strip()
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="Native Bing Dynamic Wallpapers engine for KDE Plasma 6",
+    )
+    parser.add_argument("--quiet", "-q", action="store_true", help="Suppress log output")
+    parser.add_argument("--json", action="store_true", help="Output JSON result")
+
+    # Backwards-compatible legacy flags
+    parser.add_argument("--desktop", action="store_true", help="Legacy alias for `update`")
+    parser.add_argument("--sddm", metavar="IMAGE", help="Update legacy SDDM login wallpaper (root)")
+    parser.add_argument(
+        "--login-screen",
+        nargs="?",
+        const="__AUTO__",
+        metavar="IMAGE",
+        help="Update Plasma Login Manager / SDDM wallpaper (root)",
+    )
+
+    sub = parser.add_subparsers(dest="command")
+
+    p_upd = sub.add_parser("update", help="Fetch and apply today's deduplicated Bing wallpapers")
+    p_upd.add_argument("--force", action="store_true", help="Run even if updates are paused")
+    p_upd.add_argument("--wait-network", action="store_true", help="Wait for internet connectivity")
+    p_upd.add_argument("--notify", action="store_true", help="Show a Plasma desktop notification")
+
+    p_next = sub.add_parser("next", aliases=["shuffle"], help="Shuffle to fresh non-duplicate wallpapers")
+    p_next.add_argument("--notify", action="store_true", help="Show a Plasma desktop notification")
+
+    sub.add_parser("swap", help="Swap wallpapers across monitors")
+    sub.add_parser("pause", help="Pause automatic scheduled updates")
+    sub.add_parser("resume", help="Resume automatic scheduled updates")
+    sub.add_parser("cleanup", help="Deduplicate and prune old unused cached wallpapers")
+
+    p_status = sub.add_parser("status", help="Show current wallpapers, cache stats, and configuration")
+    p_status.add_argument("--json", dest="status_json", action="store_true", help="Output JSON")
+
+    p_cfg = sub.add_parser("config", help="Read or update configuration")
+    p_cfg.add_argument("--set", action="append", metavar="KEY=VALUE", help="Update a config option")
+    p_cfg.add_argument("--json", dest="cfg_json", action="store_true", help="Output JSON")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    quiet = args.quiet or args.json
+
+    try:
+        # Legacy & root login-screen flags
+        if args.sddm:
+            apply_login_screen_wallpaper(Path(args.sddm), mode="sddm", quiet=quiet)
+            return 0
+
+        if args.login_screen is not None:
+            if args.login_screen == "__AUTO__":
+                state = load_state()
+                lock = state.get("current", {}).get("lock") or {}
+                desks = state.get("current", {}).get("desktops") or []
+                chosen = lock.get("path") or (desks[0].get("path") if desks else "")
+                if not chosen:
+                    raise RuntimeError("No cached wallpaper found; pass an explicit IMAGE path.")
+                img_path = Path(chosen)
+            else:
+                img_path = Path(args.login_screen)
+            apply_login_screen_wallpaper(img_path, mode="auto", quiet=quiet)
+            return 0
+
+        cmd = args.command
+        if cmd is None and args.desktop:
+            cmd = "update"
+
+        if cmd == "update":
+            with instance_lock():
+                res = run_update(
+                    shuffle=False,
+                    force=getattr(args, "force", False),
+                    wait_net=getattr(args, "wait_network", False),
+                    quiet=quiet,
+                    notify_override="always" if getattr(args, "notify", False) else None,
+                )
+            if args.json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+
+        if cmd in ("next", "shuffle"):
+            with instance_lock():
+                res = run_update(
+                    shuffle=True,
+                    force=True,
+                    quiet=quiet,
+                    notify_override="always" if getattr(args, "notify", False) else None,
+                )
+            if args.json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+
+        if cmd == "swap":
+            with instance_lock():
+                res = run_swap(quiet=quiet)
+            if args.json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+
+        if cmd == "pause":
+            cfg = load_config()
+            cfg["paused"] = True
+            save_config(cfg)
+            if args.json:
+                print(json.dumps({"paused": True}))
+            else:
+                log("Automatic Bing wallpaper updates paused.", quiet=quiet)
+            return 0
+
+        if cmd == "resume":
+            cfg = load_config()
+            cfg["paused"] = False
+            save_config(cfg)
+            if args.json:
+                print(json.dumps({"paused": False}))
+            else:
+                log("Automatic Bing wallpaper updates resumed.", quiet=quiet)
+            return 0
+
+        if cmd == "cleanup":
+            with instance_lock():
+                cfg = load_config()
+                state = load_state()
+                res = cleanup_cache(state, cfg["keep_days"], quiet=quiet)
+                save_state(state)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            return 0
+
+        if cmd == "status":
+            st = build_status()
+            if args.json or getattr(args, "status_json", False):
+                print(json.dumps(st, indent=2, ensure_ascii=False))
+            else:
+                print(f"Plugin: {st['active_plugin'] or 'not set'} (native installed: {st['native_plugin_installed']})")
+                print(f"Paused: {st['paused']} | Updated: {st['updated_at'] or 'never'}")
+                for d in st["current"].get("desktops", []):
+                    print(
+                        f"  Desktop {d.get('index', 0) + 1} ({d.get('output_name', '?')} "
+                        f"{d.get('width', '?')}x{d.get('height', '?')} {d.get('variant', '')}): "
+                        f"{d.get('title', '')} [{Path(d.get('path', '')).name}]"
+                    )
+                lock = st["current"].get("lock")
+                if isinstance(lock, dict):
+                    print(f"  Lock Screen: {lock.get('title', '')} [{Path(lock.get('path', '')).name}]")
+                c = st["cache"]
+                print(
+                    f"Cache: {c['unique_images']} unique image(s), {c['duplicate_files']} duplicate(s), "
+                    f"{c['total_bytes'] / (1024 * 1024):.1f} MB ({c['directory']})"
+                )
+            return 0
+
+        if cmd == "config":
+            cfg = load_config()
+            if args.set:
+                for pair in args.set:
+                    if "=" not in pair:
+                        raise ValueError(f"Expected KEY=VALUE, got: {pair}")
+                    k, v = pair.split("=", 1)
+                    cfg[k.strip()] = parse_config_value(k.strip(), v)
+                save_config(cfg)
+            if args.json or getattr(args, "cfg_json", False):
+                print(json.dumps(cfg, indent=2, ensure_ascii=False))
+            else:
+                for k, v in cfg.items():
+                    print(f"{k} = {v}")
+            return 0
+
+        parser.print_help()
+        return 2
+
+    except Exception as exc:
+        cfg = load_config()
+        if cfg.get("notify") in ("always", "errors") and not args.json:
+            send_notification("Bing Wallpapers Error", str(exc), urgency="critical")
+        if args.json:
+            print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
+        else:
+            log(f"ERROR: {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0
+      http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+  <kcfgfile name=""/>
+
+  <group name="General">
+    <entry name="Image" type="String">
+      <label>Local file URL of the current wallpaper image</label>
+      <default></default>
+    </entry>
+    <entry name="FillMode" type="Int">
+      <label>Sizing, cropping and positioning of the wallpaper image</label>
+      <default>2</default>
+    </entry>
+    <entry name="Color" type="Color">
+      <label>Background color behind the wallpaper</label>
+      <default>#111317</default>
+    </entry>
+    <entry name="Title" type="String">
+      <label>Current wallpaper title</label>
+      <default></default>
+    </entry>
+    <entry name="Author" type="String">
+      <label>Current wallpaper photographer or attribution</label>
+      <default></default>
+    </entry>
+    <entry name="Copyright" type="String">
+      <label>Full Bing copyright description</label>
+      <default></default>
+    </entry>
+    <entry name="InfoUrl" type="String">
+      <label>Bing information URL for the current wallpaper</label>
+      <default></default>
+    </entry>
+    <entry name="Market" type="String">
+      <label>Bing market for this wallpaper</label>
+      <default>pl-PL</default>
+    </entry>
+    <entry name="StartDate" type="String">
+      <label>Bing publish date (YYYYMMDD)</label>
+      <default></default>
+    </entry>
+    <entry name="CanonicalId" type="String">
+      <label>Canonical Bing photo identifier</label>
+      <default></default>
+    </entry>
+    <entry name="OutputName" type="String">
+      <label>Monitor connector name</label>
+      <default></default>
+    </entry>
+    <entry name="ScreenIndex" type="Int">
+      <label>Plasma desktop screen index</label>
+      <default>-1</default>
+    </entry>
+    <entry name="Revision" type="Int">
+      <label>Monotonic update revision counter</label>
+      <default>0</default>
+    </entry>
+  </group>
+</kcfg>

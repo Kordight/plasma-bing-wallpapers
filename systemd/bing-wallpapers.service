@@ -1,0 +1,11 @@
+[Unit]
+Description=Update Bing Dynamic Wallpapers for KDE Plasma 6
+After=graphical-session.target plasma-plasmashell.service
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/bing-wallpapers update --wait-network
+TimeoutStartSec=90
+Nice=10
+IOSchedulingClass=idle
