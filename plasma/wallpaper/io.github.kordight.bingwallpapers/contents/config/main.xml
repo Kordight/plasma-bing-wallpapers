@@ -54,6 +54,10 @@
       <label>Plasma desktop screen index</label>
       <default>-1</default>
     </entry>
+    <entry name="Language" type="String">
+      <label>Plugin interface language (auto, en, pl)</label>
+      <default>auto</default>
+    </entry>
     <entry name="Revision" type="Int">
       <label>Monotonic update revision counter</label>
       <default>0</default>

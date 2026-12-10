@@ -2,6 +2,7 @@
 set -Eeuo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_NAME="plasma-bing-wallpapers"
 PLUGIN_ID="io.github.kordight.bingwallpapers"
 BIN_DIR="${HOME}/.local/bin"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -22,9 +23,9 @@ for arg in "$@"; do
     esac
 done
 
-echo "==> Installing CLI engine to ${BIN_DIR}/bing-wallpapers"
+echo "==> Installing CLI engine to ${BIN_DIR}/${APP_NAME}"
 mkdir -p "${BIN_DIR}"
-install -m 0755 "${REPO_DIR}/bin/bing-wallpapers" "${BIN_DIR}/bing-wallpapers"
+install -m 0755 "${REPO_DIR}/bin/${APP_NAME}" "${BIN_DIR}/${APP_NAME}"
 
 install_kpackage() {
     local pkg_type="$1"
@@ -47,22 +48,29 @@ install_kpackage() {
 install_kpackage "Plasma/Wallpaper" "${REPO_DIR}/plasma/wallpaper/${PLUGIN_ID}" "Plasma Wallpaper Plugin"
 install_kpackage "Plasma/Applet" "${REPO_DIR}/plasma/applet/${PLUGIN_ID}" "Plasma Companion Applet"
 
-echo "==> Installing systemd user service and timer"
+echo "==> Installing systemd user service and timer (${APP_NAME})"
 mkdir -p "${SYSTEMD_USER_DIR}"
-install -m 0644 "${REPO_DIR}/systemd/bing-wallpapers.service" "${SYSTEMD_USER_DIR}/bing-wallpapers.service"
-install -m 0644 "${REPO_DIR}/systemd/bing-wallpapers.timer" "${SYSTEMD_USER_DIR}/bing-wallpapers.timer"
+install -m 0644 "${REPO_DIR}/systemd/${APP_NAME}.service" "${SYSTEMD_USER_DIR}/${APP_NAME}.service"
+install -m 0644 "${REPO_DIR}/systemd/${APP_NAME}.timer" "${SYSTEMD_USER_DIR}/${APP_NAME}.timer"
 
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload
-    systemctl --user enable bing-wallpapers.timer
-    systemctl --user restart bing-wallpapers.timer
+
+    # Disable legacy bing-wallpapers timer if present, without deleting legacy files
+    if systemctl --user list-unit-files bing-wallpapers.timer --no-legend 2>/dev/null | grep -q "bing-wallpapers.timer"; then
+        echo "==> Disabling legacy bing-wallpapers.timer (legacy files preserved)"
+        systemctl --user disable --now bing-wallpapers.timer 2>/dev/null || true
+    fi
+
+    systemctl --user enable "${APP_NAME}.timer"
+    systemctl --user restart "${APP_NAME}.timer"
 fi
 
 if [[ "${NO_RUN}" == "false" && -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
-    echo "==> Running initial update & cache migration"
-    "${BIN_DIR}/bing-wallpapers" update --force
+    echo "==> Running initial update"
+    "${BIN_DIR}/${APP_NAME}" update --force
 fi
 
-echo "==> Done! Bing Dynamic Wallpapers is installed and active."
+echo "==> Done! Plasma Bing Wallpapers is installed and active."
 echo "    - Desktop settings: Right-click desktop -> Desktop and Wallpaper -> Bing Dynamic Wallpapers"
 echo "    - Panel/Tray widget: Add Widgets -> Bing Wallpapers (or System Tray Settings -> Entries)"

@@ -15,7 +15,9 @@ import org.kde.plasma.plasmoid
 WallpaperItem {
     id: root
 
-    readonly property bool isPl: Qt.locale().name.toLowerCase().indexOf("pl") === 0
+    readonly property string configuredLang: root.configuration.Language || "auto"
+    readonly property bool isPl: configuredLang === "pl"
+        || (configuredLang === "auto" && Qt.locale().name.toLowerCase().indexOf("pl") === 0)
     readonly property string imageUrl: root.configuration.Image || ""
     readonly property string titleText: root.configuration.Title || ""
     readonly property string infoUrl: root.configuration.InfoUrl || ""
@@ -26,7 +28,7 @@ WallpaperItem {
     }
 
     function runBingCli(args) {
-        var cmd = "sh -c '\"${HOME}/.local/bin/bing-wallpapers\" " + args + "'";
+        var cmd = "sh -c '\"${HOME}/.local/bin/plasma-bing-wallpapers\" " + args + "'";
         execSource.connectSource(cmd);
     }
 

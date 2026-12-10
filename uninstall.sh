@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+APP_NAME="plasma-bing-wallpapers"
 PLUGIN_ID="io.github.kordight.bingwallpapers"
-BIN_PATH="${HOME}/.local/bin/bing-wallpapers"
+BIN_PATH="${HOME}/.local/bin/${APP_NAME}"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/bing-wallpapers"
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/bing-wallpapers"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/${APP_NAME}"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/${APP_NAME}"
 PURGE=false
 
 for arg in "$@"; do
@@ -20,8 +21,8 @@ for arg in "$@"; do
 done
 
 if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user disable --now bing-wallpapers.timer 2>/dev/null || true
-    rm -f "${SYSTEMD_USER_DIR}/bing-wallpapers.service" "${SYSTEMD_USER_DIR}/bing-wallpapers.timer"
+    systemctl --user disable --now "${APP_NAME}.timer" 2>/dev/null || true
+    rm -f "${SYSTEMD_USER_DIR}/${APP_NAME}.service" "${SYSTEMD_USER_DIR}/${APP_NAME}.timer"
     systemctl --user daemon-reload || true
 fi
 
@@ -37,4 +38,4 @@ if [[ "${PURGE}" == "true" ]]; then
     echo "==> Purged cached wallpapers and configuration."
 fi
 
-echo "==> Bing Dynamic Wallpapers uninstalled."
+echo "==> Plasma Bing Wallpapers uninstalled."

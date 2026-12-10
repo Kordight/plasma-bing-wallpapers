@@ -39,12 +39,16 @@ Kirigami.FormLayout {
     property string cfg_OutputNameDefault
     property int cfg_ScreenIndex
     property int cfg_ScreenIndexDefault
+    property string cfg_Language
+    property string cfg_LanguageDefault
     property int cfg_Revision
     property int cfg_RevisionDefault
 
     property alias formLayout: root
 
-    readonly property bool isPl: Qt.locale().name.toLowerCase().indexOf("pl") === 0
+    property string activeLanguage: cfg_Language || "auto"
+    readonly property bool isPl: activeLanguage === "pl"
+        || (activeLanguage === "auto" && Qt.locale().name.toLowerCase().indexOf("pl") === 0)
     property bool busy: false
     property var serviceStatus: null
     property bool loadingConfig: false
@@ -87,7 +91,7 @@ Kirigami.FormLayout {
     }
 
     function runCli(tag, args) {
-        var cmd = "sh -c '\"${HOME}/.local/bin/bing-wallpapers\" " + args + "' # " + tag + ":" + Date.now();
+        var cmd = "sh -c '\"${HOME}/.local/bin/plasma-bing-wallpapers\" " + args + "' # " + tag + ":" + Date.now();
         execSource.connectSource(cmd);
     }
 
@@ -137,6 +141,9 @@ Kirigami.FormLayout {
                         desktopMarketCombo.currentIndex = root.findMarketIndex(cfg.desktop_market || "pl-PL");
                         lockMarketCombo.currentIndex = root.findMarketIndex(cfg.lock_market || "ja-JP");
                         portraitCombo.currentIndex = (cfg.portrait_mode === "uhd") ? 1 : 0;
+                        var lang = cfg.language || "auto";
+                        root.activeLanguage = lang;
+                        languageCombo.currentIndex = (lang === "en") ? 1 : ((lang === "pl") ? 2 : 0);
                         syncLockCheck.checked = cfg.sync_lock_screen !== false;
                         pausedCheck.checked = !!cfg.paused;
                         keepDaysSpin.value = cfg.keep_days || 14;
@@ -210,6 +217,22 @@ Kirigami.FormLayout {
     Kirigami.Separator {
         Kirigami.FormData.isSection: true
         Kirigami.FormData.label: root.tr("Bing Dynamic Service", "Usługa dynamicznych tapet Bing")
+    }
+
+    QQC2.ComboBox {
+        id: languageCombo
+        Kirigami.FormData.label: root.tr("Plugin language:", "Język wtyczki:")
+        model: [
+            root.tr("Automatic (System locale)", "Automatyczny (język systemu)"),
+            "English",
+            "Polski"
+        ]
+        onActivated: {
+            var code = currentIndex === 1 ? "en" : (currentIndex === 2 ? "pl" : "auto");
+            root.activeLanguage = code;
+            cfg_Language = code;
+            root.setConfigKey("language", code);
+        }
     }
 
     QQC2.ComboBox {

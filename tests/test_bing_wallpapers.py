@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-BIN_PATH = Path(__file__).resolve().parent.parent / "bin" / "bing-wallpapers"
+BIN_PATH = Path(__file__).resolve().parent.parent / "bin" / "plasma-bing-wallpapers"
 LOADER = importlib.machinery.SourceFileLoader("bing_wallpapers_mod", str(BIN_PATH))
 SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
 assert SPEC is not None

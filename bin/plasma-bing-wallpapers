@@ -34,7 +34,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
 
-APP_NAME = "bing-wallpapers"
+APP_NAME = "plasma-bing-wallpapers"
 PLUGIN_ID = "io.github.kordight.bingwallpapers"
 BING_API_URL = "https://www.bing.com/HPImageArchive.aspx"
 BING_BASE_URL = "https://www.bing.com"
@@ -61,6 +61,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "extra_markets": ["en-US", "de-DE", "fr-FR"],
     "keep_days": 14,
     "portrait_mode": "auto",  # "auto" (1080x1920 for portrait) or "uhd"
+    "language": "auto",  # "auto" | "en" | "pl"
     "sync_lock_screen": True,
     "use_native_wallpaper_plugin": True,
     "notify": "errors",  # "always" | "errors" | "never"
@@ -129,6 +130,8 @@ def load_config(config_dir: Path | None = None) -> dict[str, Any]:
     cfg["keep_days"] = max(1, min(365, int(cfg.get("keep_days", DEFAULT_CONFIG["keep_days"]))))
     if cfg.get("portrait_mode") not in ("auto", "uhd"):
         cfg["portrait_mode"] = "auto"
+    if cfg.get("language") not in ("auto", "en", "pl"):
+        cfg["language"] = "auto"
     if cfg.get("notify") not in ("always", "errors", "never"):
         cfg["notify"] = "errors"
     cfg["sync_lock_screen"] = bool(cfg.get("sync_lock_screen", True))
@@ -584,6 +587,7 @@ def apply_desktop_wallpapers(
     *,
     use_native_plugin: bool,
     revision: int,
+    language: str = "auto",
 ) -> str:
     """Apply wallpaper assignments to every Plasma desktop via evaluateScript."""
     plugin = PLUGIN_ID if (use_native_plugin and is_native_plugin_installed()) else "org.kde.image"
@@ -599,6 +603,7 @@ def apply_desktop_wallpapers(
             "canonicalId": a.get("canonical_id", ""),
             "outputName": a.get("output_name", ""),
             "screenIndex": a.get("index", idx),
+            "language": language,
             "revision": revision,
         }
         for idx, a in enumerate(assignments)
@@ -628,6 +633,7 @@ for (var i = 0; i < d.length; i++) {{
         d[i].writeConfig("CanonicalId", item.canonicalId);
         d[i].writeConfig("OutputName", item.outputName);
         d[i].writeConfig("ScreenIndex", item.screenIndex);
+        d[i].writeConfig("Language", item.language);
         d[i].writeConfig("Revision", item.revision);
     }}
 }}
@@ -1049,6 +1055,7 @@ def run_update(
         assigned_desktops,
         use_native_plugin=cfg["use_native_wallpaper_plugin"],
         revision=revision,
+        language=cfg.get("language", "auto"),
     )
     log(
         f"Updated {len(assigned_desktops)} desktop(s) via {active_plugin}.",
@@ -1167,6 +1174,7 @@ def run_swap(*, quiet: bool = False) -> dict[str, Any]:
         new_assignments,
         use_native_plugin=cfg["use_native_wallpaper_plugin"],
         revision=revision,
+        language=cfg.get("language", "auto"),
     )
     state["updated_at"] = now_iso()
     state["revision"] = revision
@@ -1179,19 +1187,20 @@ def run_swap(*, quiet: bool = False) -> dict[str, Any]:
 
 def query_timer_info() -> dict[str, Any]:
     systemctl = shutil.which("systemctl")
+    timer_unit = f"{APP_NAME}.timer"
     if not systemctl:
         return {"enabled": False, "active": False, "next_trigger": ""}
     info = {"enabled": False, "active": False, "next_trigger": ""}
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         en = subprocess.run(
-            [systemctl, "--user", "is-enabled", "bing-wallpapers.timer"],
+            [systemctl, "--user", "is-enabled", timer_unit],
             capture_output=True,
             text=True,
             timeout=3,
         )
         info["enabled"] = en.stdout.strip() == "enabled"
         ac = subprocess.run(
-            [systemctl, "--user", "is-active", "bing-wallpapers.timer"],
+            [systemctl, "--user", "is-active", timer_unit],
             capture_output=True,
             text=True,
             timeout=3,
@@ -1202,7 +1211,7 @@ def query_timer_info() -> dict[str, Any]:
                 systemctl,
                 "--user",
                 "show",
-                "bing-wallpapers.timer",
+                timer_unit,
                 "-p",
                 "NextElapseUSecRealtime",
                 "--value",
@@ -1422,6 +1431,19 @@ def main(argv: list[str] | None = None) -> int:
                     k, v = pair.split("=", 1)
                     cfg[k.strip()] = parse_config_value(k.strip(), v)
                 save_config(cfg)
+                # Sync Language immediately to active native wallpaper instances when changed
+                if os.environ.get("DBUS_SESSION_BUS_ADDRESS") and any(
+                    p.split("=", 1)[0].strip() == "language" for p in args.set
+                ):
+                    with contextlib.suppress(Exception):
+                        lang_js = json.dumps(cfg.get("language", "auto"))
+                        plugin_js = json.dumps(PLUGIN_ID)
+                        eval_plasma_script(
+                            f"var d = desktops(); for (var i = 0; i < d.length; i++) {{"
+                            f" if (d[i].wallpaperPlugin === {plugin_js}) {{"
+                            f" d[i].currentConfigGroup = ['Wallpaper', {plugin_js}, 'General'];"
+                            f" d[i].writeConfig('Language', {lang_js}); }} }}"
+                        )
             if args.json or getattr(args, "cfg_json", False):
                 print(json.dumps(cfg, indent=2, ensure_ascii=False))
             else:

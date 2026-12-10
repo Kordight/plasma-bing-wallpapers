@@ -17,7 +17,10 @@ import org.kde.plasma.plasmoid
 PlasmoidItem {
     id: root
 
-    readonly property bool isPl: Qt.locale().name.toLowerCase().indexOf("pl") === 0
+    readonly property string configuredLang: (statusData && statusData.config && statusData.config.language)
+        ? statusData.config.language : "auto"
+    readonly property bool isPl: configuredLang === "pl"
+        || (configuredLang === "auto" && Qt.locale().name.toLowerCase().indexOf("pl") === 0)
     property var statusData: null
     property bool busy: false
     property string lastError: ""
@@ -37,7 +40,7 @@ PlasmoidItem {
     }
 
     function runCli(tag, args) {
-        var cmd = "sh -c '\"${HOME}/.local/bin/bing-wallpapers\" " + args + "' # " + tag + ":" + Date.now();
+        var cmd = "sh -c '\"${HOME}/.local/bin/plasma-bing-wallpapers\" " + args + "' # " + tag + ":" + Date.now();
         execSource.connectSource(cmd);
     }
 
@@ -144,6 +147,11 @@ PlasmoidItem {
                 : root.tr("Pause Automatic Updates", "Wstrzymaj automatyczne aktualizacje")
             icon.name: root.isPaused ? "media-playback-start" : "media-playback-pause"
             onTriggered: root.runAction(root.isPaused ? "resume" : "pause")
+        },
+        PlasmaCore.Action {
+            text: root.isPl ? "Switch Language: English" : "Zmień język: Polski"
+            icon.name: "preferences-desktop-locale"
+            onTriggered: root.runAction("config --set language=" + (root.isPl ? "en" : "pl"))
         },
         PlasmaCore.Action {
             text: root.tr("Open Wallpaper Folder", "Otwórz folder tapet")

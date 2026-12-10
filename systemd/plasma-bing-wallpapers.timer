@@ -1,5 +1,5 @@
 [Unit]
-Description=Schedule daily deduplicated Bing wallpaper updates
+Description=Schedule daily deduplicated Bing wallpaper updates for KDE Plasma 6
 
 [Timer]
 OnStartupSec=45s
@@ -7,7 +7,7 @@ OnCalendar=*-*-* 00:15:00
 OnCalendar=*-*-* 12:15:00
 RandomizedDelaySec=2min
 Persistent=true
-Unit=bing-wallpapers.service
+Unit=plasma-bing-wallpapers.service
 
 [Install]
 WantedBy=timers.target
